@@ -342,6 +342,6 @@ IoT-Enabled-Smart-Agriculture-Monitoring-System/
 
 ## Author and GitHub Repository
 
-**Author:** Vinod Kumar  
+**Author:** Vinod Kuwar  
 **Account:** [github.com/vinodkuwar](https://github.com/vinodkuwar)  
 **Repository:** [IoT-Enabled-Smart-Agriculture-Monitoring-System](https://github.com/vinodkuwar/IoT-Enabled-Smart-Agriculture-Monitoring-System)
