@@ -1,0 +1,1003 @@
+```cpp
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include "DHT.h"
+
+// ============================================================
+// ESP32 PIN CONFIGURATION
+// ============================================================
+
+#define SOIL_PIN 34
+#define DHT_PIN 4
+#define LDR_PIN 35
+#define RELAY_PIN 25
+#define LED_PIN 26
+
+// ============================================================
+// WOKWI WIFI CONFIGURATION
+// ============================================================
+
+#define WIFI_SSID "Wokwi-GUEST"
+#define WIFI_PASSWORD ""
+
+// ============================================================
+// MQTT CONFIGURATION - PUBLIC HIVEMQ BROKER
+// ============================================================
+
+#define MQTT_BROKER_HOST "broker.hivemq.com"
+#define MQTT_BROKER_PORT 1883
+
+#define MQTT_CLIENT_ID "smart-agri-esp32-node1"
+
+#define MQTT_USERNAME ""
+#define MQTT_PASSWORD ""
+
+// MQTT TOPICS
+
+#define TOPIC_DATA "farm/node1/data"
+#define TOPIC_STATUS "farm/node1/status"
+#define TOPIC_COMMAND "farm/node1/command"
+#define TOPIC_AVAILABILITY "farm/node1/availability"
+
+// ============================================================
+// RELAY POLARITY
+// ============================================================
+
+#define RELAY_ACTIVE_HIGH true
+
+#define RELAY_ON (RELAY_ACTIVE_HIGH ? HIGH : LOW)
+#define RELAY_OFF (RELAY_ACTIVE_HIGH ? LOW : HIGH)
+
+// ============================================================
+// SOIL MOISTURE CONFIGURATION
+// ============================================================
+
+#define SOIL_SENSOR_INVERTED false
+
+#define ADC_MIN 0
+#define ADC_MAX 4095
+
+#define SOIL_DRY_THRESHOLD_PCT 35
+#define SOIL_WET_THRESHOLD_PCT 65
+
+// ============================================================
+// SAFETY TIMINGS
+// ============================================================
+
+#define MAX_PUMP_RUNTIME_MS 10000UL
+#define MIN_PUMP_OFF_TIME_MS 5000UL
+
+#define SENSOR_INTERVAL_MS 2000UL
+#define WIFI_RETRY_INTERVAL_MS 10000UL
+#define MQTT_RETRY_INTERVAL_MS 5000UL
+
+// KEEP PUMP DISABLED DURING INITIAL TESTING
+
+#define PUMP_DISABLED_FOR_INITIAL_TEST 1
+
+#define INITIAL_TEST_OFF_REASON "Initial test safe mode: pump disabled"
+
+// ============================================================
+// SENSOR AND MQTT OBJECTS
+// ============================================================
+
+#define DHT_TYPE DHT22
+
+DHT dht(DHT_PIN, DHT_TYPE);
+
+WiFiClient wifiClient;
+
+PubSubClient mqttClient(wifiClient);
+
+// ============================================================
+// GLOBAL VARIABLES
+// ============================================================
+
+enum ControlMode {
+  MODE_AUTO = 0,
+  MODE_MANUAL_ON = 1,
+  MODE_MANUAL_OFF = 2
+};
+
+ControlMode controlMode = MODE_AUTO;
+
+bool pumpOn = false;
+bool emergencyStop = false;
+bool hasPumpRunOnce = false;
+bool statusPublishPending = false;
+
+unsigned long pumpStartTimeMs = 0;
+unsigned long lastPumpOffTimeMs = 0;
+
+unsigned long lastSensorSampleMs = 0;
+unsigned long lastWifiAttemptMs = 0;
+unsigned long lastMqttAttemptMs = 0;
+
+int lastSoilRaw = 0;
+int lastSoilPct = 0;
+int lastLightRaw = 0;
+
+float lastTempC = NAN;
+float lastHumidityPct = NAN;
+
+bool sensorsValid = false;
+
+const char* pumpReason = "Startup (OFF)";
+
+String serialCmdBuffer = "";
+
+// ============================================================
+// CONTROL MODE
+// ============================================================
+
+const char* modeToString(ControlMode mode) {
+
+  switch (mode) {
+
+    case MODE_MANUAL_ON:
+      return "MANUAL_ON";
+
+    case MODE_MANUAL_OFF:
+      return "MANUAL_OFF";
+
+    case MODE_AUTO:
+    default:
+      return "AUTO";
+  }
+}
+
+// ============================================================
+// SOIL MOISTURE CONVERSION
+// ============================================================
+
+int convertSoilRawToMoisturePct(int rawValue) {
+
+  int clamped = constrain(rawValue, ADC_MIN, ADC_MAX);
+
+  if (SOIL_SENSOR_INVERTED) {
+
+    return map(clamped, ADC_MIN, ADC_MAX, 100, 0);
+
+  }
+
+  return map(clamped, ADC_MIN, ADC_MAX, 0, 100);
+}
+
+// ============================================================
+// OUTPUT CONTROL
+// ============================================================
+
+void applyOutputs(bool turnOn) {
+
+#if PUMP_DISABLED_FOR_INITIAL_TEST
+
+  turnOn = false;
+
+#endif
+
+  digitalWrite(RELAY_PIN, turnOn ? RELAY_ON : RELAY_OFF);
+
+  digitalWrite(LED_PIN, turnOn ? HIGH : LOW);
+}
+
+// ============================================================
+// PUMP COOLDOWN
+// ============================================================
+
+unsigned long getCooldownRemainingSec(unsigned long nowMs) {
+
+  if (!pumpOn && hasPumpRunOnce &&
+      (nowMs - lastPumpOffTimeMs) < MIN_PUMP_OFF_TIME_MS) {
+
+    return (MIN_PUMP_OFF_TIME_MS -
+           (nowMs - lastPumpOffTimeMs) + 999UL) / 1000UL;
+  }
+
+  return 0;
+}
+
+// ============================================================
+// PUMP RUNTIME
+// ============================================================
+
+unsigned long getPumpRuntimeSec(unsigned long nowMs) {
+
+  if (pumpOn) {
+
+    return (nowMs - pumpStartTimeMs) / 1000UL;
+
+  }
+
+  return 0;
+}
+
+// ============================================================
+// MQTT STATUS
+// ============================================================
+
+void publishStatus(unsigned long nowMs) {
+
+  if (!mqttClient.connected()) {
+    return;
+  }
+
+  char payload[256];
+
+  snprintf(
+    payload,
+    sizeof(payload),
+
+    "{\"node\":\"node1\",\"pump\":\"%s\",\"led\":\"%s\",\"mode\":\"%s\",\"emergency_stop\":%s,\"reason\":\"%s\",\"runtime_s\":%lu,\"cooldown_remaining_s\":%lu}",
+
+    pumpOn ? "ON" : "OFF",
+    pumpOn ? "ON" : "OFF",
+
+    modeToString(controlMode),
+
+    emergencyStop ? "true" : "false",
+
+    pumpReason,
+
+    getPumpRuntimeSec(nowMs),
+
+    getCooldownRemainingSec(nowMs)
+  );
+
+  mqttClient.publish(TOPIC_STATUS, payload, true);
+
+  statusPublishPending = false;
+}
+
+// ============================================================
+// MQTT SENSOR TELEMETRY
+// ============================================================
+
+void publishTelemetry(unsigned long nowMs) {
+
+  if (!mqttClient.connected()) {
+    return;
+  }
+
+  char tempBuf[16];
+  char humBuf[16];
+
+  if (isnan(lastTempC)) {
+
+    snprintf(tempBuf, sizeof(tempBuf), "null");
+
+  } else {
+
+    snprintf(tempBuf, sizeof(tempBuf), "%.1f", lastTempC);
+  }
+
+  if (isnan(lastHumidityPct)) {
+
+    snprintf(humBuf, sizeof(humBuf), "null");
+
+  } else {
+
+    snprintf(humBuf, sizeof(humBuf), "%.1f", lastHumidityPct);
+  }
+
+  char payload[320];
+
+  snprintf(
+    payload,
+    sizeof(payload),
+
+    "{\"node\":\"node1\",\"soil_raw\":%d,\"soil_pct\":%d,\"ldr_raw\":%d,\"temperature\":%s,\"humidity\":%s,\"sensors_valid\":%s,\"pump_on\":%s,\"mode\":\"%s\",\"emergency_stop\":%s,\"uptime_s\":%lu}",
+
+    lastSoilRaw,
+    lastSoilPct,
+    lastLightRaw,
+
+    tempBuf,
+    humBuf,
+
+    sensorsValid ? "true" : "false",
+
+    pumpOn ? "true" : "false",
+
+    modeToString(controlMode),
+
+    emergencyStop ? "true" : "false",
+
+    nowMs / 1000UL
+  );
+
+  mqttClient.publish(TOPIC_DATA, payload, false);
+}
+
+// ============================================================
+// PUMP STATE CONTROL
+// ============================================================
+
+void setPumpState(bool turnOn, const char* reason, unsigned long nowMs) {
+
+#if PUMP_DISABLED_FOR_INITIAL_TEST
+
+  if (turnOn) {
+
+    pumpOn = false;
+
+    pumpReason = INITIAL_TEST_OFF_REASON;
+
+    applyOutputs(false);
+
+    statusPublishPending = true;
+
+    Serial.println("[SAFETY] PUMP_ON blocked: initial test safe mode");
+
+    return;
+  }
+
+#endif
+
+  if (turnOn && !pumpOn) {
+
+    pumpOn = true;
+
+    hasPumpRunOnce = true;
+
+    pumpStartTimeMs = nowMs;
+
+    pumpReason = reason;
+
+    applyOutputs(true);
+
+    statusPublishPending = true;
+
+    Serial.print("[EVENT] Pump turned ON: ");
+
+    Serial.println(reason);
+
+  }
+
+  else if (!turnOn && pumpOn) {
+
+    pumpOn = false;
+
+    lastPumpOffTimeMs = nowMs;
+
+    pumpReason = reason;
+
+    applyOutputs(false);
+
+    statusPublishPending = true;
+
+    Serial.print("[EVENT] Pump turned OFF: ");
+
+    Serial.println(reason);
+
+  }
+
+  else {
+
+    pumpReason = reason;
+
+    applyOutputs(pumpOn);
+  }
+}
+
+// ============================================================
+// EMERGENCY STOP
+// ============================================================
+
+void triggerEmergencyStop(const char* reason, unsigned long nowMs) {
+
+  emergencyStop = true;
+
+  statusPublishPending = true;
+
+  if (pumpOn) {
+
+    setPumpState(false, reason, nowMs);
+
+  }
+
+  else {
+
+    pumpReason = reason;
+
+    applyOutputs(false);
+
+    Serial.print("[SAFETY] Emergency Stop active: ");
+
+    Serial.println(reason);
+  }
+}
+
+// ============================================================
+// RESET EMERGENCY STOP
+// ============================================================
+
+void clearEmergencyStop(unsigned long nowMs) {
+
+  emergencyStop = false;
+
+  controlMode = MODE_AUTO;
+
+  hasPumpRunOnce = true;
+
+  lastPumpOffTimeMs = nowMs;
+
+  pumpReason = "Emergency Stop cleared (cooldown)";
+
+  statusPublishPending = true;
+
+  Serial.println("[SAFETY] Emergency Stop cleared. Mode=AUTO, Cooldown active (5s).");
+}
+
+// ============================================================
+// COMMAND PROCESSING
+// ============================================================
+
+void processCommand(String cmd, const char* source, unsigned long nowMs) {
+
+  cmd.trim();
+
+  cmd.toUpperCase();
+
+  if (cmd.length() == 0) {
+    return;
+  }
+
+  Serial.print("[CMD:");
+
+  Serial.print(source);
+
+  Serial.print("] ");
+
+  Serial.println(cmd);
+
+  if (cmd == "STOP" || cmd == "ESTOP" || cmd == "E") {
+
+    triggerEmergencyStop("EMERGENCY STOP command", nowMs);
+
+  }
+
+  else if (cmd == "RESET" || cmd == "CLEAR") {
+
+    if (emergencyStop) {
+
+      clearEmergencyStop(nowMs);
+
+    }
+
+    else {
+
+      Serial.println("[INFO] Emergency Stop is not active.");
+    }
+  }
+
+  else if (cmd == "PUMP_ON") {
+
+    if (emergencyStop) {
+
+      Serial.println("[SAFETY] PUMP_ON rejected: Emergency Stop is active.");
+
+      statusPublishPending = true;
+    }
+
+    else {
+
+#if PUMP_DISABLED_FOR_INITIAL_TEST
+
+      Serial.println("[SAFETY] PUMP_ON rejected: initial test safe mode.");
+
+      pumpReason = INITIAL_TEST_OFF_REASON;
+
+      statusPublishPending = true;
+
+#else
+
+      controlMode = MODE_MANUAL_ON;
+
+      statusPublishPending = true;
+
+#endif
+
+    }
+  }
+
+  else if (cmd == "PUMP_OFF") {
+
+    controlMode = MODE_MANUAL_OFF;
+
+    setPumpState(false, "Manual PUMP_OFF command", nowMs);
+
+    statusPublishPending = true;
+  }
+
+  else if (cmd == "AUTO") {
+
+    controlMode = MODE_AUTO;
+
+    statusPublishPending = true;
+
+    if (emergencyStop) {
+
+      Serial.println("[SAFETY] Emergency Stop remains active until RESET.");
+    }
+  }
+
+  else {
+
+    Serial.print("[INFO] Unknown command: ");
+
+    Serial.println(cmd);
+  }
+}
+
+// ============================================================
+// MQTT CALLBACK
+// ============================================================
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+
+  String msg = "";
+
+  for (unsigned int i = 0; i < length && i < 64; i++) {
+
+    msg += (char)payload[i];
+  }
+
+  if (strcmp(topic, TOPIC_COMMAND) == 0) {
+
+    processCommand(msg, "MQTT", millis());
+  }
+}
+
+// ============================================================
+// SERIAL COMMANDS
+// ============================================================
+
+void handleSerialCommands(unsigned long nowMs) {
+
+  while (Serial.available() > 0) {
+
+    char ch = (char)Serial.read();
+
+    if (ch == '\n' || ch == '\r') {
+
+      processCommand(serialCmdBuffer, "SERIAL", nowMs);
+
+      serialCmdBuffer = "";
+    }
+
+    else if (serialCmdBuffer.length() < 32) {
+
+      serialCmdBuffer += ch;
+    }
+  }
+}
+
+// ============================================================
+// WIFI AND MQTT CONNECTION
+// ============================================================
+
+void maintainConnectivity(unsigned long nowMs) {
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    if ((nowMs - lastWifiAttemptMs) >= WIFI_RETRY_INTERVAL_MS) {
+
+      lastWifiAttemptMs = nowMs;
+
+      Serial.println("[NET] Reconnecting Wi-Fi...");
+
+      WiFi.reconnect();
+    }
+
+    return;
+  }
+
+  if (!mqttClient.connected()) {
+
+    if ((nowMs - lastMqttAttemptMs) >= MQTT_RETRY_INTERVAL_MS) {
+
+      lastMqttAttemptMs = nowMs;
+
+      Serial.print("[MQTT] Connecting to ");
+
+      Serial.print(MQTT_BROKER_HOST);
+
+      Serial.print(":");
+
+      Serial.println(MQTT_BROKER_PORT);
+
+      bool connected = false;
+
+      if (strlen(MQTT_USERNAME) > 0) {
+
+        connected = mqttClient.connect(
+          MQTT_CLIENT_ID,
+          MQTT_USERNAME,
+          MQTT_PASSWORD,
+          TOPIC_AVAILABILITY,
+          0,
+          true,
+          "offline"
+        );
+      }
+
+      else {
+
+        connected = mqttClient.connect(
+          MQTT_CLIENT_ID,
+          TOPIC_AVAILABILITY,
+          0,
+          true,
+          "offline"
+        );
+      }
+
+      if (connected) {
+
+        Serial.println("[MQTT] Connected.");
+
+        mqttClient.publish(TOPIC_AVAILABILITY, "online", true);
+
+        mqttClient.subscribe(TOPIC_COMMAND);
+
+        publishStatus(nowMs);
+      }
+
+      else {
+
+        Serial.print("[MQTT] Connect failed, rc=");
+
+        Serial.println(mqttClient.state());
+      }
+    }
+  }
+
+  else {
+
+    mqttClient.loop();
+  }
+}
+
+// ============================================================
+// SENSOR READING
+// ============================================================
+
+void sampleSensors() {
+
+  lastSoilRaw = analogRead(SOIL_PIN);
+
+  lastLightRaw = analogRead(LDR_PIN);
+
+  lastTempC = dht.readTemperature();
+
+  lastHumidityPct = dht.readHumidity();
+
+  bool soilOk = (lastSoilRaw >= ADC_MIN && lastSoilRaw <= ADC_MAX);
+
+  bool ldrOk = (lastLightRaw >= ADC_MIN && lastLightRaw <= ADC_MAX);
+
+  bool dhtOk = (!isnan(lastTempC) && !isnan(lastHumidityPct));
+
+  sensorsValid = (soilOk && ldrOk && dhtOk);
+
+  if (soilOk) {
+
+    lastSoilPct = convertSoilRawToMoisturePct(lastSoilRaw);
+  }
+}
+
+// ============================================================
+// AUTOMATIC IRRIGATION CONTROL
+// ============================================================
+
+void evaluateIrrigationControl(unsigned long nowMs) {
+
+  // Emergency Stop
+
+  if (emergencyStop) {
+
+    setPumpState(false, "EMERGENCY STOP active", nowMs);
+
+    return;
+  }
+
+  // Invalid Sensor Protection
+
+  if (!sensorsValid) {
+
+    setPumpState(false, "Safety OFF: Invalid sensor reading", nowMs);
+
+    return;
+  }
+
+#if PUMP_DISABLED_FOR_INITIAL_TEST
+
+  setPumpState(false, INITIAL_TEST_OFF_REASON, nowMs);
+
+  return;
+
+#endif
+
+  // Maximum Runtime Protection
+
+  if (pumpOn && (nowMs - pumpStartTimeMs) >= MAX_PUMP_RUNTIME_MS) {
+
+    if (controlMode == MODE_MANUAL_ON) {
+
+      controlMode = MODE_MANUAL_OFF;
+    }
+
+    setPumpState(false, "Safety OFF: Max runtime reached", nowMs);
+
+    return;
+  }
+
+  // Manual OFF
+
+  if (controlMode == MODE_MANUAL_OFF) {
+
+    setPumpState(false, "Manual OFF", nowMs);
+
+    return;
+  }
+
+  // Manual ON
+
+  if (controlMode == MODE_MANUAL_ON) {
+
+    if (!pumpOn) {
+
+      if (hasPumpRunOnce &&
+          (nowMs - lastPumpOffTimeMs) < MIN_PUMP_OFF_TIME_MS) {
+
+        pumpReason = "Manual ON waiting (min 5s cooldown)";
+
+        return;
+      }
+
+      setPumpState(true, "Manual PUMP_ON (safety active)", nowMs);
+    }
+
+    else {
+
+      pumpReason = "Manual ON (safety active)";
+    }
+
+    return;
+  }
+
+  // AUTOMATIC MODE WITH HYSTERESIS
+
+  if (pumpOn) {
+
+    if (lastSoilPct >= SOIL_WET_THRESHOLD_PCT) {
+
+      setPumpState(false, "Soil reached wet threshold", nowMs);
+
+      return;
+    }
+
+    pumpReason = "Irrigating (soil below wet threshold)";
+
+    return;
+  }
+
+  if (lastSoilPct <= SOIL_DRY_THRESHOLD_PCT) {
+
+    if (hasPumpRunOnce &&
+        (nowMs - lastPumpOffTimeMs) < MIN_PUMP_OFF_TIME_MS) {
+
+      pumpReason = "Cooldown active (min 5s OFF)";
+
+      return;
+    }
+
+    setPumpState(true, "Soil is dry", nowMs);
+  }
+
+  else if (lastSoilPct >= SOIL_WET_THRESHOLD_PCT) {
+
+    pumpReason = "Soil is wet";
+  }
+
+  else {
+
+    pumpReason = "Hysteresis band (maintaining OFF)";
+  }
+}
+
+// ============================================================
+// SERIAL STATUS REPORT
+// ============================================================
+
+void printStatusReport(unsigned long nowMs) {
+
+  Serial.println("----------------------------------------");
+
+  Serial.print("Soil Moisture Raw: ");
+
+  Serial.println(lastSoilRaw);
+
+  Serial.print("Soil Moisture: ");
+
+  Serial.print(lastSoilPct);
+
+  Serial.println("%");
+
+  Serial.print("Light Level: ");
+
+  Serial.println(lastLightRaw);
+
+  if (isnan(lastTempC) || isnan(lastHumidityPct)) {
+
+    Serial.println("DHT22 reading failed!");
+  }
+
+  else {
+
+    Serial.print("Temperature: ");
+
+    Serial.print(lastTempC);
+
+    Serial.println(" C");
+
+    Serial.print("Humidity: ");
+
+    Serial.print(lastHumidityPct);
+
+    Serial.println(" %");
+  }
+
+  Serial.print("Mode: ");
+
+  Serial.println(modeToString(controlMode));
+
+  Serial.print("Pump: ");
+
+  Serial.println(pumpOn ? "ON" : "OFF");
+
+  Serial.print("WiFi: ");
+
+  Serial.println(WiFi.status() == WL_CONNECTED ? "CONNECTED" : "OFFLINE");
+
+  Serial.print("MQTT: ");
+
+  Serial.println(mqttClient.connected() ? "CONNECTED" : "OFFLINE");
+
+  Serial.print("Reason: ");
+
+  Serial.println(pumpReason);
+}
+
+// ============================================================
+// SETUP
+// ============================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  // Safe startup: Relay OFF
+
+  digitalWrite(RELAY_PIN, RELAY_OFF);
+
+  pinMode(RELAY_PIN, OUTPUT);
+
+  digitalWrite(RELAY_PIN, RELAY_OFF);
+
+  digitalWrite(LED_PIN, LOW);
+
+  pinMode(LED_PIN, OUTPUT);
+
+  digitalWrite(LED_PIN, LOW);
+
+  analogReadResolution(12);
+
+  dht.begin();
+
+  // WiFi initialization
+
+  WiFi.mode(WIFI_STA);
+
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  lastWifiAttemptMs = millis();
+
+  // MQTT initialization
+
+  mqttClient.setServer(MQTT_BROKER_HOST, MQTT_BROKER_PORT);
+
+  mqttClient.setCallback(mqttCallback);
+
+  mqttClient.setBufferSize(512);
+
+  mqttClient.setSocketTimeout(2);
+
+  Serial.println();
+
+  Serial.println("SMART AGRICULTURE MONITORING SYSTEM STARTED");
+
+  Serial.println("ESP32 WOKWI SIMULATION");
+
+  Serial.println("MQTT Broker: broker.hivemq.com");
+
+  Serial.println("Relay is OFF at startup.");
+
+  Serial.println("Commands: PUMP_ON, PUMP_OFF, AUTO, STOP, RESET");
+
+#if PUMP_DISABLED_FOR_INITIAL_TEST
+
+  Serial.println("[SAFETY] Initial test safe mode enabled.");
+
+#endif
+
+  Serial.println("Soil Dry Threshold: 35%");
+
+  Serial.println("Soil Wet Threshold: 65%");
+
+  unsigned long nowMs = millis();
+
+  sampleSensors();
+
+  printStatusReport(nowMs);
+
+  lastSensorSampleMs = nowMs;
+}
+
+// ============================================================
+// MAIN LOOP
+// ============================================================
+
+void loop() {
+
+  unsigned long nowMs = millis();
+
+  handleSerialCommands(nowMs);
+
+  // Safety runtime check
+
+  if (pumpOn &&
+      (nowMs - pumpStartTimeMs) >= MAX_PUMP_RUNTIME_MS) {
+
+    evaluateIrrigationControl(nowMs);
+  }
+
+  // Maintain network connections
+
+  maintainConnectivity(nowMs);
+
+  nowMs = millis();
+
+  if (pumpOn &&
+      (nowMs - pumpStartTimeMs) >= MAX_PUMP_RUNTIME_MS) {
+
+    evaluateIrrigationControl(nowMs);
+  }
+
+  // Publish status
+
+  if (statusPublishPending) {
+
+    publishStatus(nowMs);
+  }
+
+  // Read sensors every 2 seconds
+
+  if ((nowMs - lastSensorSampleMs) >= SENSOR_INTERVAL_MS) {
+
+    lastSensorSampleMs = nowMs;
+
+    sampleSensors();
+
+    evaluateIrrigationControl(nowMs);
+
+    printStatusReport(nowMs);
+
+    publishTelemetry(nowMs);
+
+    publishStatus(nowMs);
+  }
+
+  delay(50);
+}
+```
